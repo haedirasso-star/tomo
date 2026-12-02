@@ -1,0 +1,82 @@
+# نسخة آيفون غير موقّعة (IPA) للتوقيع اليدوي بـ ESign/Sideloadly — الناتج على فرع ipa-out: Tomo.ipa
+name: Build iOS (unsigned IPA)
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios-ci]
+permissions:
+  contents: write
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '3.29.3', channel: 'stable', cache: true }
+      - run: flutter pub get
+
+      - name: Podfile + iOS 15.5
+        run: |
+          cat > ios/Podfile <<'POD'
+          platform :ios, '15.5'
+          ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+          project 'Runner', { 'Debug' => :debug, 'Profile' => :release, 'Release' => :release }
+          def flutter_root
+            f = File.expand_path(File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__)
+            raise "#{f} must exist" unless File.exist?(f)
+            File.foreach(f) { |l| m = l.match(/FLUTTER_ROOT\=(.*)/); return m[1].strip if m }
+            raise 'FLUTTER_ROOT not found'
+          end
+          require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
+          flutter_ios_podfile_setup
+          target 'Runner' do
+            use_frameworks!
+            use_modular_headers!
+            flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+            target 'RunnerTests' do
+              inherit! :search_paths
+            end
+          end
+          post_install do |installer|
+            installer.pods_project.targets.each do |t|
+              flutter_additional_ios_build_settings(t)
+              t.build_configurations.each { |c| c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.5' }
+            end
+          end
+          POD
+          sed -i '' 's/^          //' ios/Podfile
+          sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*;/IPHONEOS_DEPLOYMENT_TARGET = 15.5;/g' ios/Runner.xcodeproj/project.pbxproj
+          for m in Debug:debug Release:release Profile:release; do
+            f=ios/Flutter/${m%%:*}.xcconfig; k=${m##*:}
+            grep -q "Pods-Runner" $f 2>/dev/null || echo "#include? \"Pods/Target Support Files/Pods-Runner/Pods-Runner.$k.xcconfig\"" >> $f
+          done
+          (cd ios && pod install --repo-update)
+
+      - name: Build (no codesign)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://kjujtlehsgykzbreqyyo.supabase.co' }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -o pipefail
+          flutter build ios --release --no-codesign --build-number=$((1000 + ${{ github.run_number }})) \
+            --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" \
+            --dart-define=SITE_URL="${{ vars.SITE_URL || 'https://tomo.app' }}" --dart-define=SUPPORT_EMAIL="${{ vars.SUPPORT_EMAIL || 'support@tomo.app' }}" 2>&1 | tee /tmp/build.log \
+            || { { echo '## ❌ فشل البناء'; echo '```'; grep -E "error:|Error|\.dart:[0-9]+|\[!\]" /tmp/build.log | tail -40; echo '```'; } >> $GITHUB_STEP_SUMMARY; exit 1; }
+
+      - name: Package IPA
+        run: |
+          mkdir -p out/Payload && ditto --norsrc build/ios/iphoneos/Runner.app out/Payload/Runner.app
+          APP=out/Payload/Runner.app; xattr -cr $APP
+          # توقيع مؤقت (ad-hoc) لكل الأطر — يمنع خطأ «No code signature» ثم يعيد المالك توقيعه
+          for f in $APP/Frameworks/*.framework $APP/Frameworks/*.dylib; do [ -e "$f" ] && codesign -f -s - --timestamp=none "$f"; done
+          codesign -f -s - --timestamp=none $APP
+          cd out && ditto -c -k --norsrc --keepParent Payload Tomo.ipa && rm -rf Payload && ls -lh
+
+      - name: Publish to ipa-out branch
+        run: |
+          cd out && git init -q && git checkout -q -b ipa-out
+          git config user.name "tomo-bot"; git config user.email "bot@users.noreply.github.com"
+          git add Tomo.ipa && git commit -qm "ipa ${GITHUB_SHA::7}"
+          git push -qf "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ipa-out
+          echo "IPA: https://github.com/${{ github.repository }}/raw/ipa-out/Tomo.ipa" | tee -a $GITHUB_STEP_SUMMARY
