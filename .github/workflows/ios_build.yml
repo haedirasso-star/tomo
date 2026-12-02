@@ -71,7 +71,7 @@ jobs:
           # توقيع مؤقت (ad-hoc) لكل الأطر — يمنع خطأ «No code signature» ثم يعيد المالك توقيعه
           for f in $APP/Frameworks/*.framework $APP/Frameworks/*.dylib; do [ -e "$f" ] && codesign -f -s - --timestamp=none "$f"; done
           codesign -f -s - --timestamp=none $APP
-          cd out && ditto -c -k --norsrc --keepParent Payload Tomo.ipa && rm -rf Payload && ls -lh
+          cd out && zip -qry Tomo.ipa Payload && rm -rf Payload && ls -lh
 
       - name: Publish to ipa-out branch
         run: |
